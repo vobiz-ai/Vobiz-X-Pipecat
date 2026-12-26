@@ -5,8 +5,8 @@ Place an outbound PSTN call from a Vobiz number and hand the live audio to a
 speech in, LLM reasoning, speech out, with the whole conversation recorded.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Pipecat 1.x](https://img.shields.io/badge/Pipecat-1.x-6f42c1.svg)](https://docs.pipecat.ai)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Pipecat 1.8](https://img.shields.io/badge/Pipecat-1.8-6f42c1.svg)](https://docs.pipecat.ai)
 [![Docs](https://img.shields.io/badge/Docs-docs.vobiz.ai-0b7285.svg)](https://docs.vobiz.ai)
 
 ## Overview
@@ -34,8 +34,15 @@ WebSocket surface, `bot.py` builds and runs the pipeline in the same process, an
 `download_recording.py` is a small helper for pulling recordings afterwards.
 
 By the end of the setup below you will have dialled your own phone from a Vobiz
-number, held a spoken conversation with an OpenAI-backed agent, and found the MP3
-of that call in `recordings/`.
+number, held a spoken conversation with the agent, and found the WAV recording of
+that call in `recordings/`.
+
+The bot has two modes, set with `BOT_MODE`:
+
+| `BOT_MODE` | Pipeline | Choose it when |
+|---|---|---|
+| `cascaded` (default) | Deepgram speech-to-text → Gemini → Deepgram text-to-speech | You want to swap each service on its own and get a transcript of both sides. |
+| `realtime` | Gemini Live, speech-to-speech | You want lower latency and don't need a local transcript. |
 
 ## What you can build with it
 
@@ -75,7 +82,7 @@ WebSocket phase where audio flows in both directions.
    `VobizFrameSerializer` from it, wraps it in a `FastAPIWebsocketTransport`, and
    runs the Pipecat pipeline until either side hangs up.
 6. When the recording is ready, Vobiz posts to `/recording-ready` and the server
-   downloads the MP3 into `recordings/` using your account credentials.
+   downloads the WAV file into `recordings/` using your account credentials.
 
 ```
 ┌─────────────┐
@@ -108,7 +115,7 @@ WebSocket phase where audio flows in both directions.
        ↓ WebSocket connect + `start` event
 ┌─────────────────┐
 │  Pipecat Bot    │
-│  STT → LLM → TTS│
+│  (BOT_MODE)     │
 └──────┬──────────┘
        │
        ↓
@@ -120,16 +127,29 @@ WebSocket phase where audio flows in both directions.
 
 ### The Pipecat pipeline
 
-`run_bot()` in `bot.py` assembles seven processors in this order:
+`run_bot()` in `bot.py` builds the pipeline for the mode you chose. In `cascaded`
+mode it has seven processors:
 
 ```python
 Pipeline([
     transport.input(),          # Vobiz WebSocket → InputAudioRawFrame
-    stt,                        # OpenAISTTService
+    stt,                        # DeepgramSTTService
     context_aggregator.user(),  # LLMContextAggregatorPair.user() + Silero VAD
-    llm,                        # OpenAILLMService
-    tts,                        # OpenAITTSService (voice="ballad")
+    llm,                        # GoogleLLMService
+    tts,                        # DeepgramTTSService
     transport.output(),         # OutputAudioRawFrame → Vobiz WebSocket
+    context_aggregator.assistant(),
+])
+```
+
+In `realtime` mode, one service replaces the STT, LLM and TTS stages:
+
+```python
+Pipeline([
+    transport.input(),
+    context_aggregator.user(),
+    llm,                        # GeminiLiveLLMService
+    transport.output(),
     context_aggregator.assistant(),
 ])
 ```
@@ -140,12 +160,17 @@ Pipeline([
   must stay `False`: telephony frames are raw payloads, not WAV files.
 - **VAD** — `SileroVADAnalyzer` is passed on `LLMUserAggregatorParams`, not on the
   transport. Under Pipecat 1.x the transport-side `vad_analyzer` argument is a
-  silent no-op, which is why `requirements.txt` pins `pipecat-ai>=1.2.0,<2`.
-- **Services** — STT, LLM, and TTS are all OpenAI and all read the same
-  `OPENAI_API_KEY`. The LLM and STT models are provider defaults; the TTS voice is
-  set to `ballad` in `bot.py`.
+  silent no-op.
+- **Services** — `cascaded` mode uses `DEEPGRAM_API_KEY` for STT and TTS, and
+  `GOOGLE_API_KEY` for the LLM. `realtime` mode needs only `GOOGLE_API_KEY`. The
+  models and voices are set with environment variables; see
+  [Configuration](#configuration).
+- **Greeting** — the bot speaks first. When the call connects, `bot.py` queues an
+  `LLMRunFrame`, so the person who answers doesn't hear silence.
 - **Task parameters** — `PipelineParams(audio_in_sample_rate=8000,
-  audio_out_sample_rate=24000, enable_metrics=True, enable_usage_metrics=True)`.
+  audio_out_sample_rate=8000, enable_metrics=True, enable_usage_metrics=True)`.
+  Keep `audio_out_sample_rate` at 8000 in both modes. At higher rates the
+  serializer has to resample, and it drops some of the first audio frames.
 
 ### Audio format at each hop
 
@@ -153,9 +178,9 @@ Pipeline([
 |---|---|---|
 | Inbound | Vobiz `media` event | base64 payload, `audio/x-mulaw` at 8000 Hz (as negotiated in `start`) |
 | Inbound | Serializer `deserialize()` | `ulaw_to_pcm()` → 16-bit linear PCM at the pipeline input rate |
-| Inbound | `InputAudioRawFrame` → STT | mono PCM at `audio_in_sample_rate` (8000) |
-| Outbound | TTS → `OutputAudioRawFrame` | mono PCM at `audio_out_sample_rate` (24000) |
-| Outbound | Serializer `serialize()` | `pcm_to_ulaw()` resamples 24000 → 8000 and compands to μ-law |
+| Inbound | `InputAudioRawFrame` → STT or Gemini Live | mono PCM at `audio_in_sample_rate` (8000) |
+| Outbound | TTS or Gemini Live → `OutputAudioRawFrame` | mono PCM at `audio_out_sample_rate` (8000) |
+| Outbound | Serializer `serialize()` | `pcm_to_ulaw()` compands to μ-law; the audio is already at 8000 Hz |
 | Outbound | Vobiz `playAudio` event | base64 μ-law with `contentType` and `sampleRate` echoed back |
 
 If you set `VOBIZ_ENCODING=audio/x-l16` instead, the serializer skips companding
@@ -171,9 +196,9 @@ adopts it — logging a warning — if the two disagree.
 | File | Responsibility |
 |---|---|
 | `server.py` | FastAPI app. Places calls via the Vobiz REST API, serves the `/answer` Voice XML, hosts the media WebSocket endpoints, handles recording callbacks and human transfer, and tracks `active_calls` in memory. Runs on port `7860`. |
-| `bot.py` | Pipecat entry point. Parses the Vobiz `start` event, constructs `VobizFrameSerializer` and `FastAPIWebsocketTransport`, builds the STT → LLM → TTS pipeline, and runs it with `PipelineRunner`. |
+| `bot.py` | Pipecat entry point. Parses the Vobiz `start` event, constructs `VobizFrameSerializer` and `FastAPIWebsocketTransport`, builds the pipeline for `BOT_MODE`, and runs it with `PipelineRunner`. |
 | `download_recording.py` | Standalone helper that downloads a recording URL with `X-Auth-ID` / `X-Auth-Token` headers into `manual_record/`. |
-| `requirements.txt` | Pins `pipecat-ai[websocket,openai,silero]>=1.2.0,<2` and `pipecat-vobiz>=0.0.3,<0.1`, plus FastAPI, uvicorn, aiohttp, requests, python-dotenv, and loguru. |
+| `requirements.txt` | Pins `pipecat-ai[google,deepgram,silero,websocket]>=1.8.1,<1.9` and `pipecat-vobiz>=0.0.3,<0.1`, plus FastAPI, uvicorn, aiohttp, requests, python-dotenv, and loguru. |
 | `env.example` | Annotated template for `.env`. Copy it, do not edit it in place. |
 | `pipecat.serializers.vobiz` | Supplied by the `pipecat-vobiz` package, not vendored here. Provides `VobizFrameSerializer` and `parse_vobiz_start()`. |
 
@@ -187,8 +212,9 @@ still reach the bot.
 |---|---|
 | Vobiz account | Sign up at [vobiz.ai](https://vobiz.ai) and take your Auth ID and Auth Token from the console. |
 | A Vobiz phone number | Used as the caller ID on outbound calls. Required for `POST /start` unless you pass `from_number` in the request body. |
-| OpenAI API key | Funded key from [platform.openai.com](https://platform.openai.com). It is used for STT, the LLM, and TTS. |
-| Python 3.10 or newer | Pipecat 1.x requires 3.10+. |
+| Google (Gemini) API key | From [Google AI Studio](https://aistudio.google.com). Needed in both modes. |
+| Deepgram API key | From [console.deepgram.com](https://console.deepgram.com). Needed in `cascaded` mode, for STT and TTS. |
+| Python 3.11 or newer | Pipecat 1.8 requires 3.11+. |
 | A public HTTPS tunnel | [ngrok](https://ngrok.com) or equivalent, so Vobiz can reach `/answer` and the `wss://` endpoint from the internet. |
 | A phone to answer | The destination handset for your first test call. |
 
@@ -223,7 +249,8 @@ still reach the bot.
    Fill in at minimum:
 
    ```env
-   OPENAI_API_KEY=your-openai-key
+   GOOGLE_API_KEY=your-gemini-key
+   DEEPGRAM_API_KEY=your-deepgram-key
    VOBIZ_AUTH_ID=your-auth-id
    VOBIZ_AUTH_TOKEN=your-auth-token
    VOBIZ_PHONE_NUMBER=+15550001111
@@ -255,13 +282,19 @@ the copy — `.env` is already in `.gitignore`.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `OPENAI_API_KEY` | Yes | — | Key used by `OpenAISTTService`, `OpenAILLMService`, and `OpenAITTSService` in `bot.py`. |
+| `BOT_MODE` | No | `cascaded` | `cascaded` or `realtime`. Any other value raises an error when a call connects. |
+| `GOOGLE_API_KEY` | Yes | — | Gemini API key, used in both modes. `bot.py` also accepts it as `GEMINI_API_KEY`. |
+| `DEEPGRAM_API_KEY` | In `cascaded` mode | — | Deepgram key for STT and TTS. |
+| `GEMINI_MODEL` | No | `gemini-3.6-flash` | `cascaded` mode: the Gemini text model. Your key must have access to it. |
+| `DEEPGRAM_VOICE` | No | `aura-2-thalia-en` | `cascaded` mode: the Deepgram voice. |
+| `GEMINI_LIVE_MODEL` | No | `models/gemini-3.8-live` | `realtime` mode: a Live-capable model. Keep the `models/` prefix. |
+| `GEMINI_VOICE` | No | `Charon` | `realtime` mode: the Gemini Live voice. |
 | `VOBIZ_AUTH_ID` | Yes | — | Vobiz Auth ID. Used for the REST call, the recording download, and the serializer's REST hang-up. `make_vobiz_call()` raises if it is missing. |
 | `VOBIZ_AUTH_TOKEN` | Yes | — | Vobiz Auth Token, sent as `X-Auth-Token`. `make_vobiz_call()` raises if it is missing. |
 | `PUBLIC_URL` | Yes in practice | Request `Host` header | Public `https://` base URL for this server. Also required by `POST /initiate-transfer`, which returns HTTP 500 without it. |
 | `VOBIZ_PHONE_NUMBER` | Conditional | — | Caller ID for `POST /start`. Only optional if the request body supplies `from_number`; otherwise `/start` returns HTTP 400. |
 | `VOBIZ_ENCODING` | No | `audio/x-mulaw` | Wire encoding. `audio/x-mulaw` or `audio/x-l16`. Used in `<Stream contentType>` and as the serializer hint. |
-| `VOBIZ_SAMPLE_RATE` | No | `8000` | Wire sample rate in Hz. The serializer accepts 8000, 16000, or 24000; `env.example` notes that 24000 is not reliably available in every region. |
+| `VOBIZ_SAMPLE_RATE` | No | `8000` | Wire sample rate in Hz. Use 8000 or 16000. |
 | `VOBIZ_L16_ENDIAN` | No | `be` in code, `le` in `env.example` | Byte order for `audio/x-l16` only. `be` swaps between Pipecat's native little-endian PCM and a big-endian wire; `le` is a passthrough. Ignored for μ-law. |
 | `ENV` | No | `local` | `local` or `production`. `production` switches the WebSocket URL source and appends a `serviceHost` query parameter. |
 | `VOBIZ_PROD_WS_URL` | When `ENV=production` | — | Public `wss://` URL where the bot is hosted. `get_websocket_url()` raises a `ValueError` if `ENV=production` and this is unset. |
@@ -270,37 +303,27 @@ the copy — `.env` is already in `.gitignore`.
 | `TRANSFER_AGENT_NUMBER` | For transfers | — | E.164 number dialled by the `<Dial>` element. `/answer` and `/transfer-to-human` return HTTP 500 if a transfer is attempted while this is unset. There is deliberately no hardcoded fallback. |
 | `ENABLE_RECORDING` | No | `true` | Set to `false` to omit the `<Record>` element from the answer XML. |
 | `MAX_RECORDING_LENGTH` | No | `3600` | Value of `maxLength` on `<Record>`, in seconds. |
-| `DEEPGRAM_API_KEY` | No | — | Present in `env.example` only. `bot.py` as shipped uses OpenAI STT; set this if you swap in `DeepgramSTTService`. |
 
 ### Customising the bot
 
-Edit `bot.py`. The system prompt sets the personality and the opening line:
+To change what the bot says, edit these two constants in `bot.py`:
 
-```python
-messages = [
-    {
-        "role": "system",
-        "content": "You are a friendly customer service agent...",
-    },
-]
+- `SYSTEM_PROMPT` sets the personality and rules in both modes.
+- `GREETING_SEED` tells the bot how to open the call in `realtime` mode.
+
+To change the model or voice, set the variables in `.env` and restart the server.
+For example, in `cascaded` mode:
+
+```env
+GEMINI_MODEL=gemini-3.6-flash
+DEEPGRAM_VOICE=aura-2-thalia-en
 ```
 
-Change the TTS voice:
+To switch to Gemini Live:
 
-```python
-tts = OpenAITTSService(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    voice="nova",  # alloy, echo, fable, onyx, nova, shimmer, ballad
-)
-```
-
-Pin a specific LLM instead of the provider default:
-
-```python
-llm = OpenAILLMService(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    model="gpt-4o",
-)
+```env
+BOT_MODE=realtime
+GEMINI_VOICE=Puck
 ```
 
 ## Running it
@@ -359,10 +382,10 @@ against, and the ngrok host with your own.
 - The handset rings. On answer, the log shows
   `[SUCCESS] WebSocket connection accepted for outbound call`, then
   `Vobiz start: callId=..., streamId=..., mediaFormat=('audio/x-mulaw', 8000)`.
-- `Starting outbound call conversation` appears, and the agent speaks its opening
+- `Call connected (cascaded) — triggering greeting` appears, and the agent speaks its opening
   line. Speak back and it replies.
-- On hang-up: `Outbound call ended`, and the pipeline task is cancelled.
-- Shortly after, `[RECORDING CALLBACK] Downloaded to recordings/<id>.mp3`.
+- On hang-up: `Call ended`, and the pipeline task is cancelled.
+- Shortly after, `[RECORDING CALLBACK] ✅ Downloaded to recordings/<id>.wav`.
 
 You can inspect live state at any time:
 
@@ -378,10 +401,10 @@ downloads the file with authentication into `recordings/`, which is gitignored.
 If the automatic download fails, fetch it yourself:
 
 ```bash
-curl -X GET "https://media.vobiz.ai/v1/Account/YOUR_AUTH_ID/Recording/RECORDING_ID.mp3" \
+curl -X GET "https://media.vobiz.ai/v1/Account/YOUR_AUTH_ID/Recording/RECORDING_ID.wav" \
   -H "X-Auth-ID: YOUR_AUTH_ID" \
   -H "X-Auth-Token: YOUR_AUTH_TOKEN" \
-  -o recording.mp3
+  -o recording.wav
 ```
 
 Or edit the URL at the bottom of `download_recording.py` and run it; it writes
@@ -422,7 +445,7 @@ For a persistent deployment, replace the tunnel rather than the code:
 | `POST` | `/start` | Initiates an outbound call. Body: `{"phone_number": "...", "from_number": "...", "body": {...}}`. `phone_number` is required; `from_number` falls back to `VOBIZ_PHONE_NUMBER`; `body` is JSON that is forwarded to `/answer` as a query parameter. |
 | `GET` `POST` | `/answer` | Vobiz answer webhook. Returns `<Stream>` XML normally, or `<Speak>` + `<Dial>` XML when the call's `transfer_requested` flag is set. Accepts `CallUUID` and `body_data` query parameters. |
 | `GET` `POST` | `/recording-finished` | Optional recording-stopped webhook. Logs `RecordUrl`, `RecordingDuration`, `RecordingID`, `CallUUID`, and `RecordingEndReason` from the form body, and stores the recording ID against the call. |
-| `GET` `POST` | `/recording-ready` | Recording-available callback wired into `<Record callbackUrl>`. Downloads the MP3 into `recordings/` using account credentials. |
+| `GET` `POST` | `/recording-ready` | Recording-available callback wired into `<Record callbackUrl>`. Downloads the WAV file into `recordings/` using account credentials. |
 | `POST` | `/transfer-to-human` | Returns the `<Speak>` + `<Dial>` transfer XML. Fetched by Vobiz, not called directly. |
 | `POST` | `/initiate-transfer` | Body: `{"call_uuid": "..."}`. Marks the call as transferring and calls the Vobiz transfer API. Expects HTTP 202 back from Vobiz. |
 | `GET` | `/active-calls` | Returns the in-memory call registry: status, start time, WebSocket path, and recording details. |
@@ -491,7 +514,8 @@ net, which is why `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` are passed into it.
 - [Vobiz documentation](https://docs.vobiz.ai) and [API reference](https://docs.vobiz.ai/api-reference)
 - [Vobiz Stream XML and stream events](https://docs.vobiz.ai/xml/stream/stream-events)
 - [Pipecat documentation](https://docs.pipecat.ai)
-- [OpenAI API documentation](https://platform.openai.com/docs)
+- [Gemini API documentation](https://ai.google.dev/gemini-api/docs)
+- [Deepgram documentation](https://developers.deepgram.com)
 - [ngrok documentation](https://ngrok.com/docs)
 
 ## Troubleshooting
@@ -505,7 +529,9 @@ net, which is why `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` are passed into it.
 | `Vobiz first WS message was <something> , expected 'start'` | Something consumed the handshake before `parse_vobiz_start()` | Do not call `parse_telephony_websocket()` on this socket; the handler in `server.py` deliberately skips it. |
 | WebSocket connects, media frames arrive, but STT produces nothing, and `VOBIZ_ENCODING=audio/x-l16` | Wire byte order does not match the configured one | Flip `VOBIZ_L16_ENDIAN` between `be` and `le` and restart. |
 | Audio is present but garbled or chipmunk-pitched | Wire sample rate disagrees with what the pipeline was told | Check the `Vobiz start:` log line for the negotiated `mediaFormat` and align `VOBIZ_SAMPLE_RATE`; the serializer logs a warning when it has to adopt a different value. |
-| Bot connects but never speaks first | The opening turn is driven by the system prompt only | Confirm the system prompt still contains the "Begin by saying" instruction, and check the OpenAI key has credit. |
+| `BOT_MODE=cascaded needs DEEPGRAM_API_KEY` or `needs GOOGLE_API_KEY` in the logs | A key for the mode you chose is missing | Add the key to `.env` and restart the server. |
+| Gemini returns HTTP 404 | Your key can't use the model you set | Set `GEMINI_MODEL` to a model your key can access. Newer keys can't use models older than 3.x. |
+| The first words of the bot's speech are clipped | `audio_out_sample_rate` was raised above 8000 | Set it back to 8000 in `bot.py`. |
 | WebSocket upgrade is silently refused at 24000 Hz | That rate is not available in every region | Set `VOBIZ_SAMPLE_RATE=8000` or `16000`. |
 | HTTP 500 "TRANSFER_AGENT_NUMBER not configured in .env" | Transfer attempted with no destination | Set `TRANSFER_AGENT_NUMBER` to an E.164 number and restart. |
 | `POST /initiate-transfer` returns HTTP 404 "not found in active calls" | The `call_uuid` is not in the in-memory registry | Use the `call_uuid` returned by `/start`, and check `GET /active-calls`. The registry is lost on restart. |
@@ -514,7 +540,7 @@ net, which is why `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` are passed into it.
 
 ## Security notes
 
-- `.env` holds your Vobiz and OpenAI credentials and is excluded by `.gitignore`.
+- `.env` holds your Vobiz, Google and Deepgram credentials and is excluded by `.gitignore`.
   Commit `env.example` only.
 - `make_vobiz_call()` logs the Auth ID in full and only the last four characters
   of the Auth Token. Drop those lines entirely before running anywhere with shared
@@ -532,8 +558,8 @@ net, which is why `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` are passed into it.
 - `active_calls` is an in-memory dictionary. It contains phone metadata and
   recording IDs, and it disappears on restart — which is a privacy property but
   also means transfers cannot survive a redeploy.
-- Transcripts and audio leave your infrastructure for OpenAI's STT, LLM, and TTS
-  endpoints. Review that against your data-handling policy before going live.
+- Call audio and transcripts leave your infrastructure for Deepgram and Google
+  (`cascaded` mode) or Google only (`realtime` mode). Review that against your data-handling policy before going live.
 
 ## Roadmap
 
@@ -548,8 +574,8 @@ net, which is why `VOBIZ_AUTH_ID` and `VOBIZ_AUTH_TOKEN` are passed into it.
 - [ ] Emit turn-latency metrics. `enable_metrics` is already on, so surface
       time-to-first-token and time-to-first-audio through a Prometheus endpoint or
       structured logs instead of leaving them in the frame stream.
-- [ ] Move model IDs, TTS voice, and the system prompt out of `bot.py` and into
-      configuration, so the agent can be re-scripted without a code change.
+- [ ] Move the system prompt and greeting out of `bot.py` and into configuration,
+      so the agent can be re-scripted without a code change.
 - [ ] Replace the in-memory `active_calls` dictionary with Redis or a database, so
       call state and in-flight transfers survive a restart or a second worker.
 - [ ] Add a deployment path beyond local plus tunnel: a Dockerfile, a health
@@ -579,7 +605,8 @@ Released under the [MIT License](./LICENSE) © Vobiz.
 MIT is permissive: you may use, modify, and redistribute this code, including in
 closed-source commercial products, provided the copyright notice and licence text
 are retained. There is no warranty. If your organisation needs a different
-licensing arrangement, contact [piyush@vobiz.ai](mailto:piyush@vobiz.ai).
+licensing arrangement, open a ticket in the [Vobiz Console](https://console.vobiz.ai) under
+**Support** > **Submit a Ticket**.
 
 ## Built by Team Vobiz
 
@@ -587,9 +614,10 @@ licensing arrangement, contact [piyush@vobiz.ai](mailto:piyush@vobiz.ai).
 voice APIs, SIP trunking, and AI voice agents. This repository is built and
 maintained by the Vobiz team.
 
-**Maintainer:** Piyush Sahoo — [piyush@vobiz.ai](mailto:piyush@vobiz.ai) · [LinkedIn](https://www.linkedin.com/in/piyush-s713/)
+**Maintainer:** Piyush Sahoo · [LinkedIn](https://www.linkedin.com/in/piyush-s713/)
 
-Questions, or want to talk through an integration? Open an issue on this repo,
-or reach out directly at [piyush@vobiz.ai](mailto:piyush@vobiz.ai).
+Questions, or want to talk through an integration? Open an issue on this repo.
+For help with your account or a live call, open a ticket in the [Vobiz Console](https://console.vobiz.ai)
+under **Support** > **Submit a Ticket**. Never share your Auth Token.
 
 **Useful links:** [Docs](https://docs.vobiz.ai) · [API reference](https://docs.vobiz.ai/api-reference) · [Sign up](https://vobiz.ai)
