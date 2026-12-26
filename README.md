@@ -186,5 +186,3 @@ Your phone rings. When you answer, the server logs the `start` event with the ne
 ## License
 
 [MIT](./LICENSE) © Vobiz
-
-**Maintainer:** Piyush Sahoo · [LinkedIn](https://www.linkedin.com/in/piyush-s713/)
