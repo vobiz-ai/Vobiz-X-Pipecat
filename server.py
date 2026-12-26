@@ -69,7 +69,6 @@ async def make_vobiz_call(
     url = f"https://api.vobiz.ai/api/v1/Account/{auth_id}/Call/"
 
     print(f"[DEBUG] API URL: {url}")
-    print(f"[DEBUG] Request Headers: {headers}")
     print(f"[DEBUG] Request Body: {json.dumps(data, indent=2)}")
     print(f"[DEBUG] Answer URL being sent: {answer_url}")
 
