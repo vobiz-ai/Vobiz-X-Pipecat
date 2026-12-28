@@ -36,8 +36,8 @@ Stream a Vobiz phone call into a Pipecat AI voice pipeline over a WebSocket: a F
 ### 1. Clone the repo
 
 ```bash
-git clone https://github.com/vobiz-ai/Vobiz-X-Pipecat.git
-cd Vobiz-X-Pipecat
+git clone https://github.com/vobiz-ai/vobiz-pipecat-agent.git
+cd vobiz-pipecat-agent
 ```
 
 ### 2. Install the dependencies
@@ -172,14 +172,14 @@ Your phone rings. When you answer, the server logs the `start` event with the ne
 
 - [Docs page for this example](https://www.vobiz.ai/docs/examples/vobiz-x-pipecat)
 - [Reference](./REFERENCE.md): the full call flow, file layout, endpoints and customization notes
-- [Bare-metal AI voice agent on VobizXML Stream](https://github.com/vobiz-ai/Vobiz-All-XML-python): the same idea with no framework or SDK.
+- [Bare-metal AI voice agent on VobizXML Stream](https://github.com/vobiz-ai/vobiz-xml-all-features): the same idea with no framework or SDK.
 - [Bun WebSocket server for Vobiz call audio](https://www.vobiz.ai/docs/examples/vobiz-bun-media-stream): a minimal WebSocket media server in Bun.
 - [Pipecat and Vobiz: AI voice agents on calls](https://www.vobiz.ai/docs/integrations/pipecat): the Vobiz and Pipecat integration guide.
 - [Stream events: the WebSocket message flow](https://www.vobiz.ai/docs/xml/stream/stream-events): every event on the stream.
 
 ## Support
 
-- **A problem with this example:** [open an issue](https://github.com/vobiz-ai/Vobiz-X-Pipecat/issues).
+- **A problem with this example:** [open an issue](https://github.com/vobiz-ai/vobiz-pipecat-agent/issues).
 - **Your account, your numbers or a live call:** in the [Vobiz Console](https://console.vobiz.ai), click **Support** > **Submit a Ticket**. Include the call UUID and the time of the call. Never share your Auth Token.
 - **Platform status:** [status.vobiz.ai](https://status.vobiz.ai)
 
